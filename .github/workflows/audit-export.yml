@@ -22,14 +22,13 @@ jobs:
             --owner=0 --group=0 --numeric-owner \
             --exclude=.git \
             --exclude=target \
-            --exclude=intents-source.tar.gz \
-            -czf intents-source.tar.gz .
-          sha256sum intents-source.tar.gz | tee intents-source.sha256
+            -czf /tmp/intents-source.tar.gz .
+          sha256sum /tmp/intents-source.tar.gz | tee /tmp/intents-source.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: intents-audit-source
           path: |
-            intents-source.tar.gz
-            intents-source.sha256
+            /tmp/intents-source.tar.gz
+            /tmp/intents-source.sha256
           if-no-files-found: error
           retention-days: 1
