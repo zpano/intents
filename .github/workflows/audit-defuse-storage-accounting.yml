@@ -67,7 +67,7 @@ jobs:
 
               // The root is an ordinary account here, not an MT contract. It attaches zero
               // deposit and performs no preceding token transfer.
-              let (outcome, refunds) = env
+              let (_outcome, refunds) = env
                   .root
                   .mt_on_transfer(
                       env.defuse.contract_id().clone(),
@@ -105,13 +105,12 @@ jobs:
                   .expect("fake balance must be queryable");
 
               println!(
-                  "AUDIT_SANDBOX_STORAGE before={} after={} growth={} token_count={} balance={} gas_tgas={} deposit_yocto=0",
+                  "AUDIT_SANDBOX_STORAGE before={} after={} growth={} token_count={} balance={} deposit_yocto=0",
                   before.storage_usage,
                   after.storage_usage,
                   growth,
                   token_count,
                   balance.0,
-                  outcome.total_gas_used().as_tgas(),
               );
 
               assert_eq!(balance, U128(1));
