@@ -1,0 +1,76 @@
+name: Audit Wallet Global Contract Query
+
+on:
+  push:
+    branches:
+      - audit/wallet-global-contract-query
+
+permissions:
+  contents: read
+
+jobs:
+  query:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACCOUNT_ID: 0sb0d7ef4f935c6ef78e08ad03569767aaec4223a3
+      RPC_URL: https://rpc.mainnet.near.org
+    steps:
+      - name: Query public account and global-deployer state
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rpc() {
+            curl --fail --silent --show-error \
+              -H 'Content-Type: application/json' \
+              --data "$1" \
+              "$RPC_URL"
+          }
+
+          echo '=== status ==='
+          curl --fail --silent --show-error "$RPC_URL/status" \
+            | jq '{chain_id:.chain_id, latest_protocol_version:.latest_protocol_version, sync_info:.sync_info}'
+
+          echo '=== view_account ==='
+          rpc "$(jq -nc --arg a "$ACCOUNT_ID" '{jsonrpc:"2.0",id:"account",method:"query",params:{request_type:"view_account",finality:"final",account_id:$a}}')" \
+            | jq .
+
+          echo '=== view_access_key_list ==='
+          rpc "$(jq -nc --arg a "$ACCOUNT_ID" '{jsonrpc:"2.0",id:"keys",method:"query",params:{request_type:"view_access_key_list",finality:"final",account_id:$a}}')" \
+            | jq .
+
+          echo '=== view_code summary ==='
+          rpc "$(jq -nc --arg a "$ACCOUNT_ID" '{jsonrpc:"2.0",id:"code",method:"query",params:{request_type:"view_code",finality:"final",account_id:$a}}')" \
+            | python3 -c 'import base64,hashlib,json,sys; r=json.load(sys.stdin); print(json.dumps({"error":r.get("error"),"block_height":r.get("result",{}).get("block_height"),"block_hash":r.get("result",{}).get("block_hash"),"rpc_hash":r.get("result",{}).get("hash"),"sha256":hashlib.sha256(base64.b64decode(r.get("result",{}).get("code_base64", ""))).hexdigest(),"code_len":len(base64.b64decode(r.get("result",{}).get("code_base64", "")))},indent=2))'
+
+          echo '=== view_state summary ==='
+          rpc "$(jq -nc --arg a "$ACCOUNT_ID" '{jsonrpc:"2.0",id:"state",method:"query",params:{request_type:"view_state",finality:"final",account_id:$a,prefix_base64:""}}')" \
+            | python3 -c 'import base64,json,sys; r=json.load(sys.stdin); vals=r.get("result",{}).get("values",[]); print(json.dumps({"error":r.get("error"),"block_height":r.get("result",{}).get("block_height"),"entries":[{"key_b64":v["key"],"key_hex":base64.b64decode(v["key"]).hex(),"value_b64":v["value"],"value_len":len(base64.b64decode(v["value"]))} for v in vals[:20]],"entry_count":len(vals)},indent=2))'
+
+          for method in gd_owner_id gd_code_hash gd_approved_hash; do
+            echo "=== call_function: $method ==="
+            response="$(rpc "$(jq -nc --arg a "$ACCOUNT_ID" --arg m "$method" '{jsonrpc:"2.0",id:$m,method:"query",params:{request_type:"call_function",finality:"final",account_id:$a,method_name:$m,args_base64:"e30="}}')")"
+            echo "$response" | jq '{error,result:{block_height:.result.block_height,block_hash:.result.block_hash,logs:.result.logs}}'
+            echo "$response" | python3 -c 'import json,sys; r=json.load(sys.stdin); b=bytes(r.get("result",{}).get("result",[])); print("decoded:",b.decode(errors="replace"))'
+          done
+
+      - name: Query public explorer metadata
+        shell: bash
+        run: |
+          set -u
+          urls=(
+            "https://api.nearblocks.io/v3/accounts/$ACCOUNT_ID"
+            "https://api.nearblocks.io/v3/accounts/$ACCOUNT_ID/contract"
+            "https://api.nearblocks.io/v3/accounts/$ACCOUNT_ID/contract/deployments"
+            "https://api.nearblocks.io/v3/accounts/$ACCOUNT_ID/keys"
+            "https://api.nearblocks.io/v1/account/$ACCOUNT_ID/txns?limit=100"
+            "https://api.fastnear.com/v1/account/$ACCOUNT_ID/full"
+          )
+          for url in "${urls[@]}"; do
+            echo "=== GET $url ==="
+            code="$(curl --silent --show-error --location --output /tmp/response --write-out '%{http_code}' "$url" || true)"
+            echo "HTTP $code"
+            head -c 12000 /tmp/response || true
+            echo
+          done
