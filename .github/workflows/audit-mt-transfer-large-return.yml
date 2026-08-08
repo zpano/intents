@@ -12,6 +12,8 @@ jobs:
   reproduce:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-A warnings"
     steps:
       - name: Checkout fixed upstream snapshot
         uses: actions/checkout@v4
