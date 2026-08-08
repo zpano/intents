@@ -18,6 +18,9 @@ jobs:
       - name: Checkout audit snapshot
         uses: actions/checkout@v4
 
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -28,122 +31,113 @@ jobs:
         with:
           cache-all-crates: "true"
 
-      - name: Create standalone storage-accounting PoC
+      - name: Install cargo-near
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/near/cargo-near/releases/download/cargo-near-v0.22.0/cargo-near-installer.sh | sh
+
+      - name: Inject real sandbox regression
         shell: bash
         run: |
-          mkdir -p audit/storage-accounting-poc/src
+          cat > tests/src/tests/defuse/tokens/nep245/storage_accounting.rs <<'RS'
+          use crate::tests::defuse::env::{Env, env};
+          use defuse_sandbox::{
+              account::Account,
+              extensions::mt::{Mt, MtBalanceOfArgs, MtExt, MtOnTransferArgs},
+              kit::AccountId,
+          };
+          use near_sdk_core::json_types::U128;
+          use rstest::rstest;
 
-          cat > audit/storage-accounting-poc/Cargo.toml <<'TOML'
-          [package]
-          name = "defuse-storage-accounting-poc"
-          version = "0.1.0"
-          edition = "2024"
+          #[rstest]
+          #[tokio::test]
+          async fn direct_mt_on_transfer_persists_unpaid_storage(#[future(awt)] env: Env) {
+              // A valid implicit internal owner whose private key is intentionally unknown.
+              let fake_owner_id: AccountId = "11".repeat(32).parse().unwrap();
+              let before = env
+                  .root
+                  .account(env.defuse.contract_id())
+                  .await
+                  .expect("view_account before attack");
 
-          [workspace]
+              let token_count = 64usize;
+              let token_ids: Vec<String> = (0..token_count)
+                  .map(|i| format!("fake-{i:04}-{}", "x".repeat(64)))
+                  .collect();
+              let previous_owner_ids = vec![fake_owner_id.clone(); token_count];
+              let amounts = vec![1u128; token_count];
 
-          [dependencies]
-          defuse = { path = "../../contracts/defuse", features = ["contract"] }
-          near-sdk = { version = "5.29.0", features = ["unit-testing"] }
-          TOML
-
-          cat > audit/storage-accounting-poc/src/lib.rs <<'RS'
-          #[cfg(test)]
-          mod tests {
-              use defuse::{
-                  contract::{
-                      Contract,
-                      config::{DefuseConfig, RolesConfig},
-                  },
-                  core::fees::{FeesConfig, Pips},
-                  nep245::{MultiTokenCore, receiver::MultiTokenReceiver},
-              };
-              use near_sdk::{
-                  AccountId, Gas, NearToken, PromiseOrValue, env,
-                  json_types::U128,
-                  test_utils::VMContextBuilder,
-                  testing_env,
-              };
-
-              #[test]
-              fn direct_mt_on_transfer_consumes_unpaid_storage() {
-                  let contract_id: AccountId = "intents.near".parse().unwrap();
-                  let attacker_id: AccountId = "attacker.near".parse().unwrap();
-                  // A valid implicit account whose private key is intentionally unknown.
-                  let fake_owner_id: AccountId = "11".repeat(32).parse().unwrap();
-
-                  let mut context = VMContextBuilder::new();
-                  context
-                      .current_account_id(contract_id.clone())
-                      .signer_account_id(attacker_id.clone())
-                      .predecessor_account_id(attacker_id.clone())
-                      .account_balance(NearToken::from_near(10_000))
-                      .prepaid_gas(Gas::from_tgas(300));
-                  testing_env!(context.build());
-
-                  let mut contract = Contract::new(DefuseConfig {
-                      wnear_id: "wrap.near".parse().unwrap(),
-                      fees: FeesConfig {
-                          fee: Pips::ZERO,
-                          fee_collector: contract_id,
+              // The root is an ordinary account here, not an MT contract. It attaches zero
+              // deposit and performs no preceding token transfer.
+              let (outcome, refunds) = env
+                  .root
+                  .mt_on_transfer(
+                      env.defuse.contract_id().clone(),
+                      MtOnTransferArgs {
+                          sender_id: &fake_owner_id,
+                          previous_owner_ids: &previous_owner_ids,
+                          token_ids: &token_ids,
+                          amounts: &amounts,
+                          msg: "",
                       },
-                      roles: RolesConfig::default(),
-                  });
+                  )
+                  .await
+                  .expect("ordinary account can call mt_on_transfer directly");
 
-                  let before = env::storage_usage();
-                  let token_count = 64usize;
-                  let token_ids: Vec<String> = (0..token_count)
-                      .map(|i| format!("fake-{i:04}-{}", "x".repeat(64)))
-                      .collect();
-                  let raw_input_token_bytes: usize = token_ids.iter().map(String::len).sum();
+              assert_eq!(refunds, vec![U128(0); token_count]);
 
-                  // This is a direct call from an ordinary account. No real MT transfer took
-                  // place and zero deposit is attached, yet the receiver accepts the claim.
-                  let result = MultiTokenReceiver::mt_on_transfer(
-                      &mut contract,
-                      fake_owner_id.clone(),
-                      vec![fake_owner_id.clone(); token_count],
-                      token_ids.clone(),
-                      vec![U128(1); token_count],
-                      String::new(),
-                  );
+              let after = env
+                  .root
+                  .account(env.defuse.contract_id())
+                  .await
+                  .expect("view_account after attack");
+              let growth = after
+                  .storage_usage
+                  .checked_sub(before.storage_usage)
+                  .expect("storage usage must not shrink");
 
-                  let PromiseOrValue::Value(refunds) = result else {
-                      panic!("unexpected promise result");
-                  };
-                  assert_eq!(refunds, vec![U128(0); token_count]);
+              let wrapped = format!("nep245:{}:{}", env.root.account_id(), token_ids[0]);
+              let verifier = env.root.contract::<Mt>(env.defuse.contract_id());
+              let balance = verifier
+                  .mt_balance_of(MtBalanceOfArgs {
+                      account_id: &fake_owner_id,
+                      token_id: &wrapped,
+                  })
+                  .await
+                  .expect("fake balance must be queryable");
 
-                  let after = env::storage_usage();
-                  let growth = after.checked_sub(before).unwrap();
-                  let locked_cost = env::storage_byte_cost()
-                      .saturating_mul(growth.into())
-                      .as_yoctonear();
-                  println!(
-                      "AUDIT_STORAGE_GROWTH before={before} after={after} growth={growth} locked_cost_yocto={locked_cost} token_count={token_count} raw_token_bytes={raw_input_token_bytes} attached_deposit={}",
-                      env::attached_deposit().as_yoctonear(),
-                  );
+              println!(
+                  "AUDIT_SANDBOX_STORAGE before={} after={} growth={} token_count={} balance={} gas_tgas={} deposit_yocto=0",
+                  before.storage_usage,
+                  after.storage_usage,
+                  growth,
+                  token_count,
+                  balance.0,
+                  outcome.total_gas_used().as_tgas(),
+              );
 
-                  for token_id in token_ids {
-                      let wrapped = format!("nep245:{attacker_id}:{token_id}");
-                      assert_eq!(
-                          MultiTokenCore::mt_balance_of(
-                              &contract,
-                              fake_owner_id.clone(),
-                              wrapped.clone(),
-                          ),
-                          U128(1),
-                      );
-                      assert_eq!(MultiTokenCore::mt_supply(&contract, wrapped), Some(U128(1)));
-                  }
-
-                  assert_eq!(env::attached_deposit(), NearToken::ZERO);
-                  assert!(growth > 0, "the unauthenticated call must grow persistent storage");
-              }
+              assert_eq!(balance, U128(1));
+              assert!(growth > 0, "real transaction must persist attacker-paid-by-contract storage");
           }
           RS
 
-          cargo fmt --manifest-path audit/storage-accounting-poc/Cargo.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/src/tests/defuse/tokens/nep245/mod.rs")
+          text = path.read_text()
+          line = "mod storage_accounting;"
+          if line not in text:
+              path.write_text(text.rstrip() + "\n" + line + "\n")
+          PY
 
-      - name: Run isolated unit reproduction
+          cargo fmt --all
+
+      - name: Build required contract artifacts
         run: |
-          cargo test --manifest-path audit/storage-accounting-poc/Cargo.toml \
-            direct_mt_on_transfer_consumes_unpaid_storage -- --nocapture
+          make defuse
+          make defuse-poa-factory
+
+      - name: Run real sandbox reproduction
+        env:
+          DEFUSE_USE_OUT_DIR: res
+        run: |
+          cargo test -p defuse-tests --no-default-features --features defuse \
+            direct_mt_on_transfer_persists_unpaid_storage -- --nocapture
