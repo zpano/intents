@@ -1,0 +1,159 @@
+name: Audit MT Transfer Large Return
+
+on:
+  push:
+    branches:
+      - audit/mt-transfer-large-return
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout fixed upstream snapshot
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: "true"
+
+      - name: Install cargo-near
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/near/cargo-near/releases/download/cargo-near-v0.22.0/cargo-near-installer.sh | sh
+
+      - name: Inject isolated regression test
+        shell: bash
+        run: |
+          cat > tests/src/tests/defuse/tokens/nep245/mt_transfer_large_return.rs <<'RS'
+          use defuse_sandbox::{
+              account::Account,
+              extensions::{
+                  defuse::core::token_id::{TokenId, nep245::Nep245TokenId},
+                  mt::{Mt, MtBalanceOfArgs, MtExt, MtOnTransferArgs},
+              },
+              kit::NearToken,
+          };
+          use defuse_test_utils::wasms::MT_RECEIVER_STUB_WASM;
+          use multi_token_receiver_stub::MTReceiverMode;
+          use near_sdk_core::json_types::U128;
+          use rstest::rstest;
+
+          use crate::tests::defuse::env::{Env, env};
+
+          #[rstest]
+          #[tokio::test]
+          async fn mt_transfer_large_return_still_refunds(#[future(awt)] env: Env) {
+              env.transaction(env.defuse.contract_id())
+                  .transfer(NearToken::from_near(1000))
+                  .await
+                  .unwrap()
+                  .result()
+                  .unwrap();
+
+              let sender = env.create_named_user("sender").await;
+              let author = env.create_named_user("author").await;
+              let receiver = env
+                  .deploy_sub_contract(
+                      "receiver",
+                      NearToken::from_near(100),
+                      MT_RECEIVER_STUB_WASM.to_vec(),
+                      None,
+                  )
+                  .await
+                  .unwrap();
+
+              let raw_token_id = "normal-asset".to_string();
+              let amount = 1_000_000u128;
+              let wrapped_token_id = TokenId::Nep245(Nep245TokenId::new(
+                  author.account_id().clone(),
+                  raw_token_id.clone(),
+              ))
+              .to_string();
+
+              author
+                  .mt_on_transfer(
+                      env.defuse.contract_id(),
+                      MtOnTransferArgs {
+                          sender_id: sender.account_id(),
+                          previous_owner_ids: &[author.account_id().clone()],
+                          token_ids: &[raw_token_id],
+                          amounts: &[amount],
+                          msg: "",
+                      },
+                  )
+                  .await
+                  .unwrap();
+
+              let verifier = env.contract::<Mt>(env.defuse.contract_id());
+              let balance_of = async |account_id| {
+                  verifier
+                      .mt_balance_of(MtBalanceOfArgs {
+                          account_id,
+                          token_id: &wrapped_token_id,
+                      })
+                      .await
+                      .unwrap()
+                      .0
+              };
+
+              assert_eq!(balance_of(sender.account_id()).await, amount);
+              assert_eq!(balance_of(receiver.account_id()).await, 0);
+
+              let large_return_msg = serde_json::to_string(&MTReceiverMode::ReturnBytes(U128(
+                  3 * 1024 * 1024,
+              )))
+              .unwrap();
+
+              let (_result, used_amounts) = sender
+                  .mt_batch_transfer_call(
+                      env.defuse.contract_id(),
+                      receiver.account_id().clone(),
+                      vec![wrapped_token_id.clone()],
+                      vec![amount],
+                      None,
+                      large_return_msg,
+                  )
+                  .await
+                  .unwrap();
+
+              println!("used amounts after 3 MiB receiver return: {used_amounts:?}");
+              assert_eq!(used_amounts, vec![0]);
+              assert_eq!(balance_of(sender.account_id()).await, amount);
+              assert_eq!(balance_of(receiver.account_id()).await, 0);
+          }
+          RS
+
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/src/tests/defuse/tokens/nep245/mod.rs")
+          text = path.read_text()
+          line = "mod mt_transfer_large_return;"
+          if line not in text:
+              path.write_text(text.rstrip() + "\n" + line + "\n")
+          PY
+
+          cargo fmt --all
+
+      - name: Build required contract artifacts
+        run: |
+          make defuse
+          make defuse-poa-factory
+          make multi-token-receiver-stub
+
+      - name: Run isolated end-to-end reproduction
+        env:
+          DEFUSE_USE_OUT_DIR: res
+        run: |
+          cargo test -p defuse-tests --all-features \
+            mt_transfer_large_return_still_refunds -- --nocapture
