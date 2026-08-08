@@ -1,0 +1,35 @@
+name: Audit source export
+
+on:
+  push:
+    branches:
+      - audit/gd-concurrent-refund-v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create deterministic source snapshot
+        run: |
+          tar \
+            --sort=name \
+            --mtime='UTC 1970-01-01' \
+            --owner=0 --group=0 --numeric-owner \
+            --exclude=.git \
+            --exclude=target \
+            --exclude=intents-source.tar.gz \
+            -czf intents-source.tar.gz .
+          sha256sum intents-source.tar.gz | tee intents-source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intents-audit-source
+          path: |
+            intents-source.tar.gz
+            intents-source.sha256
+          if-no-files-found: error
+          retention-days: 1
