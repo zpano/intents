@@ -96,19 +96,28 @@ jobs:
                   .unwrap();
 
               let verifier = env.contract::<Mt>(env.defuse.contract_id());
-              let balance_of = async |account_id| {
+              assert_eq!(
                   verifier
                       .mt_balance_of(MtBalanceOfArgs {
-                          account_id,
+                          account_id: sender.account_id(),
                           token_id: &wrapped_token_id,
                       })
                       .await
                       .unwrap()
-                      .0
-              };
-
-              assert_eq!(balance_of(sender.account_id()).await, amount);
-              assert_eq!(balance_of(receiver.account_id()).await, 0);
+                      .0,
+                  amount,
+              );
+              assert_eq!(
+                  verifier
+                      .mt_balance_of(MtBalanceOfArgs {
+                          account_id: receiver.account_id(),
+                          token_id: &wrapped_token_id,
+                      })
+                      .await
+                      .unwrap()
+                      .0,
+                  0,
+              );
 
               let large_return_msg = serde_json::to_string(&MTReceiverMode::ReturnBytes(U128(
                   3 * 1024 * 1024,
@@ -129,8 +138,28 @@ jobs:
 
               println!("used amounts after 3 MiB receiver return: {used_amounts:?}");
               assert_eq!(used_amounts, vec![0]);
-              assert_eq!(balance_of(sender.account_id()).await, amount);
-              assert_eq!(balance_of(receiver.account_id()).await, 0);
+              assert_eq!(
+                  verifier
+                      .mt_balance_of(MtBalanceOfArgs {
+                          account_id: sender.account_id(),
+                          token_id: &wrapped_token_id,
+                      })
+                      .await
+                      .unwrap()
+                      .0,
+                  amount,
+              );
+              assert_eq!(
+                  verifier
+                      .mt_balance_of(MtBalanceOfArgs {
+                          account_id: receiver.account_id(),
+                          token_id: &wrapped_token_id,
+                      })
+                      .await
+                      .unwrap()
+                      .0,
+                  0,
+              );
           }
           RS
 
@@ -155,5 +184,5 @@ jobs:
         env:
           DEFUSE_USE_OUT_DIR: res
         run: |
-          cargo test -p defuse-tests --all-features \
+          cargo test -p defuse-tests --no-default-features --features defuse \
             mt_transfer_large_return_still_refunds -- --nocapture
