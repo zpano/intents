@@ -1,0 +1,84 @@
+name: Audit d503 Compatibility
+
+on:
+  push:
+    branches:
+      - audit/d503-source-export
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Inject refactor compatibility tests
+        run: |
+          mkdir -p contracts/defuse/core/tests
+          cat > contracts/defuse/core/tests/audit_refactor_compat.rs <<'RS'
+          use borsh::BorshSerialize;
+          use defuse_core::{AccountId, Gas, NearToken};
+          use near_sdk::json_types::U128;
+          use serde::{Deserialize, Serialize};
+          use serde_with::{DisplayFromStr, serde_as};
+
+          #[derive(BorshSerialize)]
+          struct LegacyAmount(U128);
+
+          #[derive(BorshSerialize)]
+          struct CurrentAmount(u128);
+
+          #[derive(Serialize, Deserialize)]
+          struct LegacyJson {
+              amount: U128,
+          }
+
+          #[serde_as]
+          #[derive(Serialize, Deserialize)]
+          struct CurrentJson {
+              #[serde_as(as = "DisplayFromStr")]
+              amount: u128,
+          }
+
+          #[test]
+          fn u128_borsh_and_json_are_legacy_compatible() {
+              for amount in [0, 1, u64::MAX as u128, u128::MAX] {
+                  assert_eq!(
+                      borsh::to_vec(&LegacyAmount(U128(amount))).unwrap(),
+                      borsh::to_vec(&CurrentAmount(amount)).unwrap(),
+                  );
+                  let old = serde_json::to_string(&LegacyJson { amount: U128(amount) }).unwrap();
+                  let new = serde_json::to_string(&CurrentJson { amount }).unwrap();
+                  assert_eq!(old, new);
+                  let _: LegacyJson = serde_json::from_str(&new).unwrap();
+                  let _: CurrentJson = serde_json::from_str(&old).unwrap();
+              }
+          }
+
+          #[test]
+          fn near_sdk_reexports_are_the_same_primitive_types() {
+              let account: AccountId = "alice.near".parse().unwrap();
+              let sdk_account: near_sdk::AccountId = account.clone();
+              assert_eq!(account, sdk_account);
+
+              let gas = Gas::from_tgas(42);
+              let sdk_gas: near_sdk::Gas = gas;
+              assert_eq!(gas, sdk_gas);
+
+              let token = NearToken::from_yoctonear(u128::MAX);
+              let sdk_token: near_sdk::NearToken = token;
+              assert_eq!(token, sdk_token);
+          }
+          RS
+      - name: Core all-feature tests
+        run: cargo test -p defuse-core --all-features -- --nocapture
+      - name: NEP-245 all-feature tests
+        run: cargo test -p defuse-nep245 --all-features -- --nocapture
+      - name: Defuse contract unit tests
+        run: cargo test -p defuse --all-features --lib -- --nocapture
