@@ -1,0 +1,29 @@
+name: Audit Export d503 Source
+
+on:
+  push:
+    branches:
+      - audit/d503-source-export
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Create source archive
+        run: |
+          tar --exclude=.git --exclude=target -czf intents-d503-source.tar.gz .
+          sha256sum intents-d503-source.tar.gz > intents-d503-source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intents-d503-source
+          path: |
+            intents-d503-source.tar.gz
+            intents-d503-source.sha256
+          retention-days: 1
