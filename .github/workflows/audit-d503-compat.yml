@@ -88,4 +88,4 @@ jobs:
       - name: NEP-245 all-feature tests
         run: cargo test -p defuse-nep245 --all-features -- --nocapture
       - name: Defuse contract unit tests
-        run: cargo test -p defuse --all-features --lib -- --nocapture
+        run: cargo test -p defuse --all-features --features near-sdk/unit-testing --lib -- --nocapture
