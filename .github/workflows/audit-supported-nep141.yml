@@ -1,0 +1,49 @@
+name: Audit Supported NEP141 Inventory
+
+on:
+  push:
+    branches:
+      - audit/d503-source-export
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch production token registry
+        run: |
+          curl --fail --silent --show-error --location \
+            https://1click.chaindefuser.com/v0/tokens \
+            --output /tmp/tokens.json
+      - name: Extract NEAR and NEP-141 identifiers
+        run: |
+          python3 - <<'PY'
+          import json, re
+          data=json.load(open('/tmp/tokens.json'))
+          strings=[]
+          def walk(x,path='$'):
+              if isinstance(x,dict):
+                  for k,v in x.items(): walk(v,f'{path}.{k}')
+              elif isinstance(x,list):
+                  for i,v in enumerate(x): walk(v,f'{path}[{i}]')
+              elif isinstance(x,str):
+                  if 'nep141:' in x.lower() or x.endswith('.near') or '.near:' in x:
+                      strings.append((path,x))
+          walk(data)
+          with open('/tmp/near-token-strings.tsv','w') as f:
+              for p,s in sorted(set(strings)):
+                  f.write(f'{p}\t{s}\n')
+          print('registry_type=',type(data).__name__)
+          print('matched_strings=',len(strings))
+          print(open('/tmp/near-token-strings.tsv').read()[:20000])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supported-nep141-inventory
+          path: |
+            /tmp/tokens.json
+            /tmp/near-token-strings.tsv
+          retention-days: 1
