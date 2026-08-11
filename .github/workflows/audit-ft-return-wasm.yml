@@ -1,0 +1,265 @@
+name: Audit Production FT Return Paths
+
+on:
+  push:
+    branches:
+      - audit/d503-source-export
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Fetch production token code
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import itertools
+          import json
+          import os
+          import random
+          import threading
+          import time
+          import urllib.error
+          import urllib.request
+
+          REGISTRY='https://1click.chaindefuser.com/v0/tokens'
+          RPCS=[
+              'https://free.rpc.fastnear.com',
+              'https://near.lava.build',
+              'https://1rpc.io/near',
+              'https://rpc.mainnet.near.org',
+          ]
+          counter=itertools.count()
+          lock=threading.Lock()
+
+          def get_json(url):
+              req=urllib.request.Request(url,headers={'User-Agent':'near-intents-audit/1.0'})
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  return json.load(r)
+
+          def rpc(params,request_id):
+              payload={'jsonrpc':'2.0','id':request_id,'method':'query','params':params}
+              errors=[]
+              for attempt in range(12):
+                  with lock:
+                      idx=next(counter)
+                  endpoint=RPCS[(idx+attempt)%len(RPCS)]
+                  try:
+                      req=urllib.request.Request(
+                          endpoint,data=json.dumps(payload).encode(),headers={
+                              'Content-Type':'application/json',
+                              'User-Agent':'near-intents-audit/1.0',
+                          }
+                      )
+                      with urllib.request.urlopen(req,timeout=45) as r:
+                          result=json.load(r)
+                      if not result.get('error'):
+                          return result
+                      errors.append({'endpoint':endpoint,'error':result['error']})
+                  except Exception as exc:
+                      errors.append({'endpoint':endpoint,'error':repr(exc)})
+                  time.sleep(min(4.0,0.2*(2**min(attempt,4)))+random.random()*0.2)
+              return {'errors':errors}
+
+          registry=get_json(REGISTRY)
+          contracts=sorted({
+              row.get('assetId','').split(':',1)[1]
+              for row in registry if isinstance(row,dict)
+              and row.get('assetId','').lower().startswith('nep141:')
+          })
+
+          def inspect(item):
+              i,account=item
+              account_result=rpc({
+                  'request_type':'view_account','finality':'final','account_id':account,
+              },i*2+1)
+              code_hash=(account_result.get('result') or {}).get('code_hash')
+              return account,code_hash,account_result.get('error') or account_result.get('errors')
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              account_rows=list(pool.map(inspect,enumerate(contracts)))
+
+          reps={}
+          account_errors=[]
+          for account,code_hash,error in account_rows:
+              if code_hash:
+                  reps.setdefault(code_hash,account)
+              else:
+                  account_errors.append({'account_id':account,'error':error})
+
+          os.makedirs('/tmp/ft-wasm',exist_ok=True)
+          manifests=[]
+          for index,(code_hash,account) in enumerate(sorted(reps.items())):
+              result=rpc({
+                  'request_type':'view_code','finality':'final','account_id':account,
+              },100000+index)
+              code=(result.get('result') or {}).get('code_base64')
+              if not code:
+                  manifests.append({'account_id':account,'code_hash':code_hash,'error':result.get('error') or result.get('errors')})
+                  continue
+              import base64
+              path=f'/tmp/ft-wasm/{index:03d}.wasm'
+              open(path,'wb').write(base64.b64decode(code))
+              manifests.append({'account_id':account,'code_hash':code_hash,'path':path})
+
+          json.dump({
+              'registry_contract_count':len(contracts),
+              'unique_code_hashes':len(reps),
+              'account_errors':account_errors,
+              'contracts':manifests,
+          },open('/tmp/ft-wasm/manifest.json','w'),indent=2,sort_keys=True)
+          print('contracts=',len(contracts),'unique_code_hashes=',len(reps),'downloaded=',sum('path' in x for x in manifests))
+          print(json.dumps(manifests,indent=2)[:20000])
+          PY
+      - name: Build Wasm call graph analyzer
+        run: |
+          mkdir -p /tmp/wasm-analyzer/src
+          cat >/tmp/wasm-analyzer/Cargo.toml <<'TOML'
+          [package]
+          name = "wasm-analyzer"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          anyhow = "1"
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          wasmparser = "0.240"
+          TOML
+          cat >/tmp/wasm-analyzer/src/main.rs <<'RS'
+          use anyhow::{Context, Result};
+          use serde::{Deserialize, Serialize};
+          use std::{collections::{HashMap, HashSet}, fs, path::Path};
+          use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+
+          #[derive(Debug, Deserialize)]
+          struct Manifest { contracts: Vec<Contract> }
+          #[derive(Debug, Deserialize)]
+          struct Contract { account_id: String, code_hash: String, path: Option<String>, error: Option<serde_json::Value> }
+          #[derive(Debug, Serialize)]
+          struct Analysis {
+              account_id: String,
+              code_hash: String,
+              export_found: bool,
+              exported_function_index: Option<u32>,
+              value_return_import_index: Option<u32>,
+              direct_value_return: bool,
+              reachable_value_return: bool,
+              reachable_call_indirect: bool,
+              error: Option<String>,
+          }
+
+          fn reaches(
+              idx: u32,
+              imported_funcs: u32,
+              value_return: Option<u32>,
+              calls: &HashMap<u32, Vec<u32>>,
+              indirect: &HashSet<u32>,
+              visiting: &mut HashSet<u32>,
+          ) -> (bool, bool) {
+              if Some(idx) == value_return { return (true, false); }
+              if idx < imported_funcs || !visiting.insert(idx) { return (false, false); }
+              let mut vr = false;
+              let mut ci = indirect.contains(&idx);
+              for callee in calls.get(&idx).into_iter().flatten() {
+                  let (a,b)=reaches(*callee,imported_funcs,value_return,calls,indirect,visiting);
+                  vr |= a; ci |= b;
+              }
+              visiting.remove(&idx);
+              (vr,ci)
+          }
+
+          fn analyze(account_id: String, code_hash: String, path: &Path) -> Result<Analysis> {
+              let bytes=fs::read(path)?;
+              let mut imported_funcs=0u32;
+              let mut value_return=None;
+              let mut export=None;
+              let mut bodies: Vec<(Vec<u32>,bool)>=Vec::new();
+
+              for payload in Parser::new(0).parse_all(&bytes) {
+                  match payload? {
+                      Payload::ImportSection(reader) => for import in reader {
+                          let import=import?;
+                          if matches!(import.ty,TypeRef::Func(_)) {
+                              if import.name == "value_return" { value_return=Some(imported_funcs); }
+                              imported_funcs += 1;
+                          }
+                      },
+                      Payload::ExportSection(reader) => for item in reader {
+                          let item=item?;
+                          if item.name == "ft_transfer" && item.kind == ExternalKind::Func { export=Some(item.index); }
+                      },
+                      Payload::CodeSectionEntry(body) => {
+                          let mut ops=body.get_operators_reader()?;
+                          let mut c=Vec::new(); let mut indirect=false;
+                          while !ops.eof() {
+                              match ops.read()? {
+                                  Operator::Call { function_index } => c.push(function_index),
+                                  Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => indirect=true,
+                                  _ => {}
+                              }
+                          }
+                          bodies.push((c,indirect));
+                      },
+                      _ => {}
+                  }
+              }
+              let mut calls=HashMap::new(); let mut indirect=HashSet::new();
+              for (i,(c,ind)) in bodies.into_iter().enumerate() {
+                  let idx=imported_funcs+i as u32;
+                  calls.insert(idx,c);
+                  if ind { indirect.insert(idx); }
+              }
+              let direct=export.and_then(|e| calls.get(&e)).is_some_and(|c| value_return.is_some_and(|v| c.contains(&v)));
+              let (reachable,reachable_indirect)=export.map(|e| reaches(e,imported_funcs,value_return,&calls,&indirect,&mut HashSet::new())).unwrap_or((false,false));
+              Ok(Analysis {
+                  account_id,code_hash,export_found:export.is_some(),exported_function_index:export,
+                  value_return_import_index:value_return,direct_value_return:direct,
+                  reachable_value_return:reachable,reachable_call_indirect:reachable_indirect,error:None,
+              })
+          }
+
+          fn main() -> Result<()> {
+              let manifest: Manifest=serde_json::from_slice(&fs::read("/tmp/ft-wasm/manifest.json")?)?;
+              let mut output=Vec::new();
+              for c in manifest.contracts {
+                  let Some(path)=c.path else {
+                      output.push(Analysis { account_id:c.account_id,code_hash:c.code_hash,export_found:false,exported_function_index:None,value_return_import_index:None,direct_value_return:false,reachable_value_return:false,reachable_call_indirect:false,error:Some(format!("download failed: {:?}",c.error)) });
+                      continue;
+                  };
+                  match analyze(c.account_id.clone(),c.code_hash.clone(),Path::new(&path)) {
+                      Ok(x)=>output.push(x),
+                      Err(e)=>output.push(Analysis { account_id:c.account_id,code_hash:c.code_hash,export_found:false,exported_function_index:None,value_return_import_index:None,direct_value_return:false,reachable_value_return:false,reachable_call_indirect:false,error:Some(format!("{e:#}")) }),
+                  }
+              }
+              fs::write("/tmp/ft-wasm/analysis.json",serde_json::to_vec_pretty(&output)?)?;
+              println!("{}",serde_json::to_string_pretty(&output)?);
+              Ok(())
+          }
+          RS
+          cargo run --manifest-path /tmp/wasm-analyzer/Cargo.toml --release
+      - name: Summarize risky implementations
+        run: |
+          python3 - <<'PY'
+          import json
+          data=json.load(open('/tmp/ft-wasm/analysis.json'))
+          risky=[x for x in data if x['reachable_value_return'] or x['reachable_call_indirect'] or not x['export_found'] or x['error']]
+          json.dump(risky,open('/tmp/ft-wasm/risky.json','w'),indent=2,sort_keys=True)
+          print('implementations=',len(data),'risky_or_unknown=',len(risky))
+          print(json.dumps(risky,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-ft-return-analysis
+          path: |
+            /tmp/ft-wasm/manifest.json
+            /tmp/ft-wasm/analysis.json
+            /tmp/ft-wasm/risky.json
+          retention-days: 1
