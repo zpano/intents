@@ -1,0 +1,29 @@
+name: Audit Export 2f3 Source
+
+on:
+  push:
+    branches:
+      - audit/2f3-source-export
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Create source archive
+        run: |
+          git archive --format=tar.gz --output=/tmp/intents-2f3-source.tar.gz HEAD
+          sha256sum /tmp/intents-2f3-source.tar.gz > /tmp/intents-2f3-source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intents-2f3-source
+          path: |
+            /tmp/intents-2f3-source.tar.gz
+            /tmp/intents-2f3-source.sha256
+          retention-days: 1
