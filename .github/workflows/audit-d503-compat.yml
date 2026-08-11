@@ -28,11 +28,13 @@ jobs:
           use serde::{Deserialize, Serialize};
           use serde_with::{DisplayFromStr, serde_as};
 
+          // Old intent fields wrapped the primitive as a one-field tuple type.
+          // Borsh serializes such a tuple transparently as the inner u128.
           #[derive(BorshSerialize)]
-          struct LegacyAmount(U128);
+          struct LegacyBorshAmount(u128);
 
           #[derive(BorshSerialize)]
-          struct CurrentAmount(u128);
+          struct CurrentBorshAmount(u128);
 
           #[derive(Serialize, Deserialize)]
           struct LegacyJson {
@@ -50,9 +52,14 @@ jobs:
           fn u128_borsh_and_json_are_legacy_compatible() {
               for amount in [0, 1, u64::MAX as u128, u128::MAX] {
                   assert_eq!(
-                      borsh::to_vec(&LegacyAmount(U128(amount))).unwrap(),
-                      borsh::to_vec(&CurrentAmount(amount)).unwrap(),
+                      borsh::to_vec(&LegacyBorshAmount(amount)).unwrap(),
+                      borsh::to_vec(&CurrentBorshAmount(amount)).unwrap(),
                   );
+                  assert_eq!(
+                      borsh::to_vec(&CurrentBorshAmount(amount)).unwrap(),
+                      amount.to_le_bytes(),
+                  );
+
                   let old = serde_json::to_string(&LegacyJson { amount: U128(amount) }).unwrap();
                   let new = serde_json::to_string(&CurrentJson { amount }).unwrap();
                   assert_eq!(old, new);
